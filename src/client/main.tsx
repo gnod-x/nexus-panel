@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronRight,
   CircleDot,
+  Download,
   FolderPlus,
   Heart,
   LayoutDashboard,
@@ -27,20 +28,29 @@ import {
   Orbit,
 } from "lucide-react";
 import { actionError, ApiError, api } from "./api";
+import "./fonts.css";
 import "./styles.css";
 import { AuthScreen } from "./AuthScreen";
 import { Home } from "./Home";
 import { Tasks } from "./Tasks";
 import { Integrations } from "./Integrations";
+import { CommandPalette } from "./CommandPalette";
+import { ServiceDetailDrawer } from "./ServiceDetailDrawer";
+import { ServiceFormDialog } from "./ServiceFormDialog";
+import { SettingsPanel } from "./SettingsPanel";
+import { collectFontText } from "./font-text";
 import type { TaskSnapshot } from "../shared/tasks";
 import type { IntegrationSnapshot } from "../shared/integrations";
-import { HOME_FONTS, HOME_FONT_IDS, type HomeFontId } from "../shared/home-fonts";
-import { Dialog } from "./Dialog";
+import { HOME_FONTS, isHomeFontId, type HomeFontId } from "../shared/home-fonts";
+import { cacheInterfaceFont, readInterfaceFont, retryInterfaceFonts, useInterfaceFont } from "./useInterfaceFont";
 import { ManagementDialog, type ManagementAction } from "./Management";
 import type { Group, Service, ServiceEvent, User } from "../server/types";
+import { planGroupMove, sortGroups, sortServices } from "./directory-order";
+import { RequestLock } from "./request-lock";
 
 type Status = Service["status"];
 type View = "overview" | "services" | "favorites" | "tasks" | "integrations" | "events" | "settings" | "groups" | `group:${number}`;
+const AUTH_CHECK_TIMEOUT_MS = 10_000;
 
 const viewPaths: Record<string, string> = {
   overview: "#/", tasks: "#/manage/tasks", services: "#/manage/services",
@@ -100,12 +110,12 @@ function App() {
     }),
     [selected, setSelected] = useState<Service | null>(null),
     [dark, setDark] = useState(() => readPreference("nexus-theme") !== "light"),
-    [homeFont, setHomeFont] = useState<HomeFontId>("calligraphy"),
-    [homeFontDraft, setHomeFontDraft] = useState<HomeFontId>("calligraphy"),
+    [homeFont, setHomeFont] = useState<HomeFontId>(readInterfaceFont),
+    [homeFontDraft, setHomeFontDraft] = useState<HomeFontId>(readInterfaceFont),
     [homeFontStatus, setHomeFontStatus] = useState(""),
     [homeFontLoading, setHomeFontLoading] = useState(false),
     [homeFontSaving, setHomeFontSaving] = useState(false),
-    [loading, setLoading] = useState(false),
+    [checkingServiceId, setCheckingServiceId] = useState<number | null>(null),
     [refreshing, setRefreshing] = useState(false),
     [menu, setMenu] = useState(false),
     [error, setError] = useState(""),
@@ -138,7 +148,10 @@ function App() {
   }, []);
   useEffect(() => {
     const path = viewPath(active);
-    if (window.location.hash !== path) window.history.pushState(null, "", path);
+    if (window.location.hash !== path) {
+      if (window.location.hash === "" && path === "#/") window.history.replaceState(null, "", path);
+      else window.history.pushState(null, "", path);
+    }
     setMenu(false);
     window.scrollTo({ top: 0, behavior: "instant" });
     document.title = inManagement ? "Nexus · 管理" : "Nexus · 工作台";
@@ -149,6 +162,10 @@ function App() {
   const [directoryState, setDirectoryState] = useState<"loading" | "ready" | "error">("loading");
   const [loggingOut, setLoggingOut] = useState(false);
   const logoutPending = useRef(false);
+  const [reorderingGroups, setReorderingGroups] = useState(false);
+  const reorderLock = useRef(new RequestLock());
+  const [exportingDirectory, setExportingDirectory] = useState(false);
+  const exportLock = useRef(new RequestLock());
   const [taskSnapshot, setTaskSnapshot] = useState<TaskSnapshot | null>(null);
   const [taskLoading, setTaskLoading] = useState(false);
   const [taskError, setTaskError] = useState("");
@@ -159,6 +176,28 @@ function App() {
   const taskRequest = useRef(0);
   const integrationRequest = useRef(0);
   const homeFontRequest = useRef(0);
+  const homeFontSavePending = useRef(false);
+  const [fontRetry, setFontRetry] = useState(0);
+  const [appliedFont, setAppliedFont] = useState<HomeFontId | null>(null);
+  const fontText = useMemo(() => collectFontText({
+    user, services, groups, events, taskSnapshot, integrationSnapshot,
+  }), [user, services, groups, events, taskSnapshot, integrationSnapshot]);
+  const fontState = useInterfaceFont(homeFont, fontText, fontRetry);
+  const previewEnabled = auth === "ready" && active === "settings" && user?.role === "admin" && homeFontDraft !== homeFont;
+  const previewLoadState = useInterfaceFont(homeFontDraft, "常用服务 · Nexus 工作台", fontRetry, previewEnabled);
+  const previewState = homeFontDraft === homeFont ? fontState : previewLoadState;
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.fontState = fontState;
+    if (fontState !== "ready") return;
+    root.style.setProperty("--nx-interface-font-family", HOME_FONTS[homeFont].family);
+    root.dataset.interfaceFont = homeFont;
+    setAppliedFont(homeFont);
+  }, [homeFont, fontState]);
+  function retryFonts() {
+    retryInterfaceFonts([...new Set([homeFont, homeFontDraft])]);
+    setFontRetry(value => value + 1);
+  }
   const directoryRequest = useRef(0);
   const checkRequest = useRef(0);
   const navRef = useRef<HTMLElement>(null);
@@ -242,8 +281,10 @@ function App() {
     }
   }
   async function saveHomeFont() {
-    if (user?.role !== "admin" || homeFontSaving) return;
+    if (user?.role !== "admin" || homeFontSavePending.current || homeFontLoading) return;
     const generation = dataGeneration.current;
+    const request = ++homeFontRequest.current;
+    homeFontSavePending.current = true;
     setHomeFontSaving(true);
     setHomeFontStatus("");
     try {
@@ -251,14 +292,19 @@ function App() {
         method: "PATCH",
         body: JSON.stringify({ homeFont: homeFontDraft }),
       });
-      if (dataGeneration.current !== generation) return;
+      if (dataGeneration.current !== generation || homeFontRequest.current !== request) return;
+      if (!isHomeFontId(result.homeFont)) throw new Error("Invalid font setting");
       setHomeFont(result.homeFont);
       setHomeFontDraft(result.homeFont);
-      setHomeFontStatus("首页字体已保存。");
+      cacheInterfaceFont(result.homeFont);
+      setHomeFontStatus("界面字体已保存。");
     } catch {
-      if (dataGeneration.current === generation) setHomeFontStatus("保存失败，请检查会话后重试。");
+      if (dataGeneration.current === generation && homeFontRequest.current === request) setHomeFontStatus("保存失败，请检查会话后重试。");
     } finally {
-      if (dataGeneration.current === generation) setHomeFontSaving(false);
+      if (dataGeneration.current === generation && homeFontRequest.current === request) {
+        homeFontSavePending.current = false;
+        setHomeFontSaving(false);
+      }
     }
   }
   async function refreshIntegrations(generation = dataGeneration.current) {
@@ -278,21 +324,24 @@ function App() {
     const request = ++homeFontRequest.current;
     const generation = dataGeneration.current;
     if (auth !== "ready") {
-      setHomeFont("calligraphy");
-      setHomeFontDraft("calligraphy");
+      setHomeFontDraft(homeFont);
       setHomeFontStatus("");
       setHomeFontLoading(false);
+      setHomeFontSaving(false);
+      homeFontSavePending.current = false;
       return;
     }
     setHomeFontLoading(true);
     api<{ homeFont: HomeFontId }>("/api/settings").then((result) => {
       if (dataGeneration.current !== generation || homeFontRequest.current !== request) return;
-      const selected = HOME_FONT_IDS.includes(result.homeFont) ? result.homeFont : "calligraphy";
+      if (!isHomeFontId(result.homeFont)) throw new Error("Invalid font setting");
+      const selected = result.homeFont;
       setHomeFont(selected);
       setHomeFontDraft(selected);
+      cacheInterfaceFont(selected);
       setHomeFontStatus("");
     }).catch(() => {
-      if (dataGeneration.current === generation && homeFontRequest.current === request) setHomeFontStatus("无法读取首页字体设置，请刷新重试。");
+      if (dataGeneration.current === generation && homeFontRequest.current === request) setHomeFontStatus("无法读取界面字体设置，请刷新重试。");
     }).finally(() => {
       if (dataGeneration.current === generation && homeFontRequest.current === request) setHomeFontLoading(false);
     });
@@ -332,16 +381,18 @@ function App() {
   }, [auth]);
   useEffect(() => {
     let live = true;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), AUTH_CHECK_TIMEOUT_MS);
     (async () => {
       try {
-        const st = await api<{ bootstrapped: boolean; usernameLoginEnabled?: boolean }>("/api/auth/status");
+        const st = await api<{ bootstrapped: boolean; usernameLoginEnabled?: boolean }>("/api/auth/status", { signal: controller.signal });
         if (live) setUsernameLogin(st.usernameLoginEnabled === true);
         if (!st.bootstrapped) {
           if (live) setAuth("bootstrap");
           return;
         }
         try {
-          const me = await api<{ user: User }>("/api/auth/me");
+          const me = await api<{ user: User }>("/api/auth/me", { signal: controller.signal });
           if (live) {
             activateSession(me.user);
           }
@@ -350,18 +401,26 @@ function App() {
           if (e instanceof ApiError && e.status === 401) setAuth("login");
           else {
             setAuth("error");
-            setAuthError("认证状态检查失败，请确认服务端正常运行");
+            setAuthError(controller.signal.aborted
+              ? "检查面板状态超时，请检查网络后重新连接。"
+              : "认证状态检查失败，请确认服务端正常运行");
           }
         }
       } catch {
         if (live) {
           setAuth("error");
-          setAuthError("无法连接服务端，请检查网络后重试");
+          setAuthError(controller.signal.aborted
+            ? "检查面板状态超时，请检查网络后重新连接。"
+            : "无法连接服务端，请检查网络后重试");
         }
+      } finally {
+        window.clearTimeout(timeoutId);
       }
     })();
     return () => {
       live = false;
+      window.clearTimeout(timeoutId);
+      controller.abort();
     };
   }, []);
   useEffect(() => {
@@ -407,11 +466,12 @@ function App() {
     if (active === "favorites") return filtered.filter((s) => favorites.includes(s.slug));
     return filtered.filter((s) => s.groupId === activeGroup?.id);
   }, [active, activeGroup, favorites, filtered]);
+  const orderedGroups = useMemo(() => sortGroups(groups), [groups]);
   async function check(s: Service) {
     const generation = dataGeneration.current;
     const request = ++checkRequest.current;
     const current = () => dataGeneration.current === generation && checkRequest.current === request;
-    setLoading(true);
+    setCheckingServiceId(s.id);
     setError("");
     try {
       const r = await api<{ service: Service }>(`/api/services/${s.id}/check`, {
@@ -425,7 +485,7 @@ function App() {
     } catch (cause) {
       if (current()) setError(actionError(cause, "检查失败，请确认服务地址和网络连接"));
     } finally {
-      if (current()) setLoading(false);
+      if (current()) setCheckingServiceId(null);
     }
   }
   async function saveService(data: Record<string, unknown>) {
@@ -437,9 +497,9 @@ function App() {
       { method: form ? "PATCH" : "POST", body: JSON.stringify(data) },
     );
     if (dataGeneration.current !== generation) return;
-    setServices((current) => form
+    setServices((current) => sortServices(form
       ? current.map((s) => s.id === result.service.id ? result.service : s)
-      : [...current, result.service]);
+      : [...current, result.service]));
     if (form && form.slug !== result.service.slug) {
       setFavorites((current) => current.map((slug) =>
         slug === form.slug ? result.service.slug : slug));
@@ -488,6 +548,71 @@ function App() {
       if (current()) setRefreshing(false);
     }
   }
+  async function moveGroup(groupId: number, direction: -1 | 1) {
+    const plan = planGroupMove(groups, groupId, direction);
+    if (!plan) return;
+    const generation = dataGeneration.current;
+    const request = reorderLock.current.begin();
+    if (request === null) return;
+    const isCurrent = () => dataGeneration.current === generation &&
+      reorderLock.current.isCurrent(request);
+    setReorderingGroups(true);
+    setError("");
+    try {
+      for (const update of plan.updates) {
+        await api(`/api/groups/${update.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ sortOrder: update.sortOrder }),
+        });
+        if (!isCurrent()) return;
+      }
+      if (!isCurrent()) return;
+      setGroups(sortGroups(plan.nextGroups));
+      setNotice("分组顺序已更新。");
+    } catch (cause) {
+      if (isCurrent()) {
+        const message = actionError(cause, "调整分组顺序失败，请稍后重试。");
+        await refreshData();
+        if (isCurrent()) setError(message);
+      }
+    } finally {
+      if (reorderLock.current.release(request) && dataGeneration.current === generation) {
+        setReorderingGroups(false);
+      }
+    }
+  }
+  async function exportDirectory() {
+    const generation = dataGeneration.current;
+    const request = exportLock.current.begin();
+    if (request === null) return;
+    const isCurrent = () => dataGeneration.current === generation &&
+      exportLock.current.isCurrent(request);
+    setExportingDirectory(true);
+    setError("");
+    try {
+      const payload = await api<unknown>("/api/export/directory");
+      if (!isCurrent()) return;
+      const json = JSON.stringify(payload, null, 2) ?? "null";
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      const date = new Date();
+      const dateString = [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
+      anchor.href = objectUrl;
+      anchor.download = "nexus-panel-directory-" + dateString + ".json";
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      setNotice("已导出目录 JSON（不含账户与系统快照，完整恢复仍需数据库备份）");
+    } catch (cause) {
+      if (isCurrent()) setError(actionError(cause, "导出目录失败，请稍后重试。"));
+    } finally {
+      if (exportLock.current.release(request) && dataGeneration.current === generation) {
+        setExportingDirectory(false);
+      }
+    }
+  }
   function toggleFavorite(service: Service) {
     setFavorites((current) =>
       current.includes(service.slug)
@@ -512,14 +637,18 @@ function App() {
       }
       if (dataGeneration.current !== generation) return;
       dataGeneration.current += 1;
+      reorderLock.current.invalidate();
+      exportLock.current.invalidate();
       directoryRequest.current += 1;
       checkRequest.current += 1;
       setSelected(null);
       setServiceForm(null);
       setManagementAction(null);
       setCommandOpen(false);
-      setLoading(false);
+      setCheckingServiceId(null);
       setRefreshing(false);
+      setReorderingGroups(false);
+      setExportingDirectory(false);
       setQuery("");
       setStatusFilter("all");
       setTaskSnapshot(null); setTaskLoading(false); setTaskError("");
@@ -564,19 +693,25 @@ function App() {
             : active === "settings"
               ? "设置"
               : (activeGroup?.name ?? "全部服务");
+  const fontNotice = fontState === "error" && (auth !== "ready" || active !== "settings") ? (
+    <div className="interface-font-notice" role="status">
+      <span>界面字体加载失败，继续使用可用字体。</span>
+      <button className="text-btn" onClick={retryFonts}>重试加载字体</button>
+    </div>
+  ) : null;
   if (auth === "loading")
-    return <AuthScreen mode="loading" onSubmit={() => {}} error="" />;
+    return <>{fontNotice}<AuthScreen mode="loading" onSubmit={() => {}} error="" /></>;
   if (auth === "error")
     return (
-      <AuthScreen
+      <>{fontNotice}<AuthScreen
         mode="error"
         onSubmit={() => window.location.reload()}
         error={authError}
-      />
+      /></>
     );
   if (auth === "bootstrap" || auth === "login")
     return (
-      <AuthScreen
+      <>{fontNotice}<AuthScreen
         mode={auth}
         usernameLogin={usernameLogin}
         error={authError}
@@ -621,10 +756,11 @@ function App() {
             }
           }
         }}
-      />
+      /></>
     );
   return (
     <div className={"app-shell " + (inManagement ? "admin-shell" : "website-shell")}>
+      {fontNotice}
       {inManagement && <aside ref={navRef} id="primary-navigation" inert={!wideNavigation && !menu} role={menu && !wideNavigation ? "dialog" : undefined}
         aria-modal={menu && !wideNavigation ? true : undefined} aria-label={menu && !wideNavigation ? "导航" : "管理导航"}
         className={"sidebar " + (wideNavigation || menu ? "open" : "")}>
@@ -674,7 +810,7 @@ function App() {
           <button className={active === "groups" ? "active" : ""} onClick={() => { setActive("groups"); setMenu(false); }}>
             <FolderPlus size={17} />分组管理
           </button>
-          {groups.map((g) => (
+          {orderedGroups.map((g) => (
             <button
               key={g.id}
               className={activeGroup?.id === g.id ? "active" : ""}
@@ -716,6 +852,12 @@ function App() {
                 >
                   <Upload size={17} />
                   导入数据
+                </button>
+              )}
+              {canDelete && (
+                <button className="nav-action" disabled={exportingDirectory} aria-busy={exportingDirectory} onClick={() => { setMenu(false); void exportDirectory(); }}>
+                  <Download size={17} />
+                  {exportingDirectory ? "导出中…" : "导出目录"}
                 </button>
               )}
             </>
@@ -837,9 +979,9 @@ function App() {
           {active === "overview" ? (
             <Home
               services={services}
-              groups={groups}
+              groups={orderedGroups}
               favorites={favorites}
-              homeFont={homeFont}
+              homeFont={appliedFont ?? undefined}
               directoryState={directoryState}
               refreshing={refreshing}
               taskSnapshot={taskSnapshot}
@@ -888,81 +1030,54 @@ function App() {
             <section className="panel full-panel group-management" aria-label="分组管理">
               <PanelHeader title="服务分组" count={directoryState === "ready" || groups.length > 0 ? groups.length : undefined} action="" />
               <div className="group-management-list">
-                {groups.map(group => (
+                {orderedGroups.map((group, index) => (
                   <div className="group-management-row" key={group.id}>
                     <span className="group-dot" style={{ background: group.color }} aria-hidden="true" />
-                    <div><strong>{group.name}</strong><span>{services.filter(service => service.groupId === group.id).length} 个服务</span></div>
-                    {canWrite && <button className="secondary" aria-label={"编辑分组" + group.name} onClick={() => setManagementAction({ type: "group", group })}>编辑分组</button>}
+                    <div><strong>{group.name}</strong><span>{services.filter(service => service.groupId === group.id).length} 个服务 · 排序 {group.sortOrder}</span></div>
+                    {canWrite && (
+                      <div className="group-management-actions">
+                        <button className="secondary" aria-label={"上移分组" + group.name} disabled={reorderingGroups || index === 0} onClick={() => void moveGroup(group.id, -1)}>上移</button>
+                        <button className="secondary" aria-label={"下移分组" + group.name} disabled={reorderingGroups || index === orderedGroups.length - 1} onClick={() => void moveGroup(group.id, 1)}>下移</button>
+                        <button className="secondary" aria-label={"编辑分组" + group.name} onClick={() => setManagementAction({ type: "group", group })}>编辑分组</button>
+                      </div>
+                    )}
                   </div>
                 ))}
-                {!groups.length && <div className="empty-state"><FolderPlus /><strong>{directoryState === "loading" ? "正在读取分组" : directoryState === "error" ? "分组尚未读取" : "还没有分组"}</strong><span>{directoryState === "ready" ? canWrite ? "点击“新建分组”，整理你的服务入口。" : "管理员创建的分组会显示在这里。" : "读取完成后再确认现有分组。"}</span></div>}
+                {!groups.length && (
+                  <div className="empty-state">
+                    <FolderPlus />
+                    <strong>
+                      {directoryState === "loading" ? "正在读取分组" : directoryState === "error" ? "分组尚未读取" : "还没有分组"}
+                    </strong>
+                    <span>
+                      {directoryState === "ready"
+                        ? canWrite ? "点击“新建分组”，整理你的服务入口。" : "管理员创建的分组会显示在这里。"
+                        : "读取完成后再确认现有分组。"}
+                    </span>
+                  </div>
+                )}
               </div>
             </section>
           ) : active === "settings" ? (
-            <section className="panel full-panel settings-panel">
-              <PanelHeader title="设置" action="" />
-              <div className="settings-content">
-                <div className="setting-row">
-                  <div>
-                    <strong>当前账户</strong>
-                    <span>{user?.email}</span>
-                  </div>
-                  <span className="setting-value">{user?.role}</span>
-                </div>
-                <div className="setting-row">
-                  <div>
-                    <strong>外观主题</strong>
-                    <span>选择工作台的显示主题。</span>
-                  </div>
-                  <button className="secondary" onClick={() => setDark((value) => !value)}>
-                    {dark ? "深色模式" : "浅色模式"}
-                  </button>
-                </div>
-                <div className="setting-row home-font-setting">
-                  <div>
-                    <strong>首页字体</strong>
-                    <span>仅调整首页展示标题和内嵌任务标题。</span>
-                  </div>
-                  {user?.role === "admin" ? (
-                    <div className="home-font-control">
-                      <div>
-                        <label className="sr-only" htmlFor="home-font-choice">首页字体</label>
-                        <select
-                          id="home-font-choice"
-                          value={homeFontDraft}
-                          disabled={homeFontLoading || homeFontSaving}
-                          onChange={(event) => { setHomeFontDraft(event.target.value as HomeFontId); setHomeFontStatus(""); }}
-                        >
-                          {HOME_FONT_IDS.map((font) => <option key={font} value={font}>{HOME_FONTS[font].label}</option>)}
-                        </select>
-                        <span className="home-font-preview" style={{ fontFamily: HOME_FONTS[homeFontDraft].family }}>
-                          常用服务 · Nexus 工作台
-                        </span>
-                      </div>
-                      <div className="home-font-save">
-                        <button className="secondary" onClick={() => void saveHomeFont()} disabled={homeFontLoading || homeFontSaving || homeFontDraft === homeFont}>
-                          {homeFontSaving ? "保存中…" : "保存字体"}
-                        </button>
-                        <span role="status" aria-live="polite">{homeFontStatus || HOME_FONTS[homeFont].label + " · 已应用"}</span>
-                      </div>
-                    </div>
-                  ) : (
-                    <span className="setting-value">{HOME_FONTS[homeFont].label}</span>
-                  )}
-                </div>
-                <div className="setting-row">
-                  <div>
-                    <strong>收藏服务</strong>
-                    <span>收藏仅保存在当前浏览器中。</span>
-                  </div>
-                  <span className="setting-value">{favorites.length}</span>
-                </div>
-                <div className="setting-row">
-                  <div><strong>服务分组</strong><span>在分组管理中整理服务分类。</span></div>
-                  <button className="secondary" onClick={() => setActive("groups")}>分组管理</button>
-                </div>
-              </div>
-            </section>
+            <SettingsPanel
+              user={user}
+              dark={dark}
+              homeFont={homeFont}
+              homeFontDraft={homeFontDraft}
+              homeFontStatus={homeFontStatus}
+              fontState={fontState}
+              previewState={previewState}
+              homeFontLoading={homeFontLoading}
+              homeFontSaving={homeFontSaving}
+              favoritesCount={favorites.length}
+              onToggleTheme={() => setDark((value) => !value)}
+              onFontDraftChange={(font) => { setHomeFontDraft(font); setHomeFontStatus(""); }}
+              onSaveFont={() => void saveHomeFont()}
+              onRetryFonts={retryFonts}
+              onManageGroups={() => setActive("groups")}
+              onExportDirectory={() => void exportDirectory()}
+              exportingDirectory={exportingDirectory}
+            />
           ) : (
             <section className="panel full-panel">
               <PanelHeader
@@ -1017,105 +1132,26 @@ function App() {
         </div>
       </main>
       {selected && (
-        <Dialog label={selected.name} className="drawer-dialog" onClose={() => setSelected(null)}>
-          <div className="drawer">
-            <div className="drawer-head">
-              <div>
-                <div className="service-icon large">{selected.icon || "SV"}</div>
-                <div>
-                  <h2>{selected.name}</h2>
-                  <p>{selected.description}</p>
-                </div>
-              </div>
-              <button className="icon-btn" aria-label="关闭服务详情" onClick={() => setSelected(null)}>
-                <X size={18} />
-              </button>
-            </div>
-            <div className="drawer-status">
-              <span
-                className={`status-pill ${statusMeta[selected.status].color}`}
-              >
-                <i />
-                {statusMeta[selected.status].label}
-              </span>
-              <span className="latency">
-                {selected.latencyMs === null ? "—" : `${selected.latencyMs} ms`}
-              </span>
-            </div>
-            <div className="drawer-section">
-              <h3>服务信息</h3>
-              <dl>
-                <dt>访问地址</dt>
-                <dd>
-                  {/^https?:\/\//i.test(selected.url) ? (
-                    <a className="service-link" href={selected.url} target="_blank" rel="noopener noreferrer">
-                      打开服务 <ArrowUpRight size={13} aria-hidden="true" />
-                    </a>
-                  ) : "未配置"}
-                </dd>
-                <dt>最后检查</dt>
-                <dd>
-                  {selected.lastCheckedAt
-                    ? new Date(selected.lastCheckedAt).toLocaleString("zh-CN")
-                    : "从未检查"}
-                </dd>
-                <dt>标签</dt>
-                <dd>
-                  <div className="tags">
-                    {selected.tags.map((t) => (
-                      <span key={t}>{t}</span>
-                    ))}
-                  </div>
-                </dd>
-              </dl>
-            </div>
-            <button
-              className={`secondary wide favorite-toggle ${favorites.includes(selected.slug) ? "is-favorite" : ""}`}
-              aria-label={favorites.includes(selected.slug) ? "取消收藏" : "收藏服务"}
-              onClick={() => toggleFavorite(selected)}
-            >
-              <Star size={15} fill={favorites.includes(selected.slug) ? "currentColor" : "none"} />
-              {favorites.includes(selected.slug) ? "已收藏" : "收藏服务"}
-            </button>
-            {inManagement && canWrite && (
-              <button
-                className="primary wide"
-                onClick={() => check(selected)}
-                disabled={loading}
-              >
-                <RefreshCw size={15} className={loading ? "spin" : ""} />
-                {loading ? "检查中..." : "立即检查"}
-              </button>
-            )}
-            {!inManagement && canWrite && <button className="secondary wide" onClick={() => setActive("services")}><Settings size={15} aria-hidden="true" />管理此服务</button>}
-            <div className="drawer-actions">
-              {inManagement && canWrite && (
-                <button
-                  className="secondary"
-                  onClick={() => {
-                    setServiceForm(selected);
-                    setSelected(null);
-                  }}
-                >
-                  编辑
-                </button>
-              )}
-              {inManagement && canDelete && (
-                <button
-                  className="danger"
-                  onClick={() => deleteService(selected)}
-                >
-                  删除
-                </button>
-              )}
-            </div>
-          </div>
-        </Dialog>
+        <ServiceDetailDrawer
+          service={selected}
+          statusMeta={statusMeta}
+          favorite={favorites.includes(selected.slug)}
+          inManagement={inManagement}
+          canWrite={canWrite}
+          canDelete={canDelete}
+          checking={checkingServiceId === selected.id}
+          onClose={() => setSelected(null)}
+          onToggleFavorite={() => toggleFavorite(selected)}
+          onCheck={() => void check(selected)}
+          onManage={() => setActive("services")}
+          onEdit={() => { setServiceForm(selected); setSelected(null); }}
+          onDelete={() => void deleteService(selected)}
+        />
       )}
       {inManagement && serviceForm !== null && (
-        <ServiceForm
+        <ServiceFormDialog
           service={serviceForm || undefined}
-          groups={groups}
+          groups={orderedGroups}
           onClose={() => setServiceForm(null)}
           onSave={saveService}
         />
@@ -1144,177 +1180,6 @@ function App() {
         />
       )}
     </div>
-  );
-}
-function ServiceForm({
-  service,
-  groups,
-  onClose,
-  onSave,
-}: {
-  service?: Service;
-  groups: Group[];
-  onClose: () => void;
-  onSave: (data: Record<string, unknown>) => Promise<void>;
-}) {
-  const [name, setName] = useState(service?.name || ""),
-    [slug, setSlug] = useState(service?.slug || ""),
-    [url, setUrl] = useState(service?.url === "#" ? "" : service?.url || ""),
-    [description, setDescription] = useState(service?.description || ""),
-    [healthUrl, setHealthUrl] = useState(service?.healthUrl || ""),
-    [tags, setTags] = useState(service?.tags.join(", ") || ""),
-    [groupId, setGroupId] = useState(String(service?.groupId || ""));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const title = service ? "编辑服务" : "添加服务";
-  return (
-    <Dialog label={title} onClose={() => { if (!busy) onClose(); }}>
-      <form
-        className="modal"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          if (busy) return;
-          setBusy(true);
-          setError("");
-          try {
-            await onSave({
-              name, slug, url, description,
-              healthUrl: healthUrl.trim() || null,
-              groupId: groupId ? Number(groupId) : null,
-              tags: [...new Set(tags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean))],
-            });
-          } catch (cause) {
-            setError(actionError(cause, "保存失败，请稍后重试。"));
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        <div className="modal-head">
-          <h2>{title}</h2>
-          <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}>
-            <X size={18} />
-          </button>
-        </div>
-        <label>
-          名称
-          <input
-            required
-            maxLength={100}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-          />
-        </label>
-        <label>
-          标识符
-          <input
-            required
-            pattern="[a-z0-9\-]+"
-            maxLength={96}
-            value={slug}
-            onChange={(e) => setSlug(e.target.value)}
-          />
-        </label>
-        <label>
-          访问地址
-          <input
-            required
-            type="url"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="http://service.local"
-          />
-        </label>
-        <label>
-          健康检查地址（可选）
-          <input type="url" value={healthUrl} onChange={(e) => setHealthUrl(e.target.value)} />
-        </label>
-        <label>
-          描述
-          <input
-            maxLength={500}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-        </label>
-        <label>
-          标签
-          <input value={tags} onChange={(e) => setTags(e.target.value)} placeholder="网络, 监控" />
-        </label>
-        <label>
-          分组
-          <select value={groupId} onChange={(e) => setGroupId(e.target.value)}>
-            <option value="">未分组</option>
-            {groups.map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        {error && <p className="auth-error" role="alert">{error}</p>}
-        <div className="modal-actions">
-          <button type="button" className="secondary" disabled={busy} onClick={onClose}>
-            取消
-          </button>
-          <button className="primary" type="submit" disabled={busy}>
-            保存服务
-          </button>
-        </div>
-      </form>
-    </Dialog>
-  );
-}
-function CommandPalette({
-  services,
-  onClose,
-  onOpen,
-}: {
-  services: Service[];
-  onClose: () => void;
-  onOpen: (s: Service) => void;
-}) {
-  const [q, setQ] = useState("");
-  const rows = services
-    .filter((s) =>
-      `${s.name} ${s.description} ${s.tags.join(" ")}`
-        .toLowerCase()
-        .includes(q.toLowerCase()),
-    )
-    .slice(0, 8);
-  return (
-    <Dialog label="搜索服务" className="command-dialog" onClose={onClose}>
-      <div className="command-palette">
-        <div className="command-input">
-          <Search size={17} />
-          <input
-            autoFocus
-            aria-label="服务搜索关键词"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="搜索服务..."
-          />
-          <button type="button" className="icon-btn" aria-label="关闭搜索" onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
-        <div className="command-results">
-          {rows.map((s) => (
-            <button key={s.id} onClick={() => onOpen(s)}>
-              <div className="service-icon">{s.icon || "SV"}</div>
-              <div>
-                <strong>{s.name}</strong>
-                <span>{s.description}</span>
-              </div>
-              <ChevronRight size={15} />
-            </button>
-          ))}
-          {rows.length === 0 && (
-            <div className="command-empty">没有匹配的服务</div>
-          )}
-        </div>
-      </div>
-    </Dialog>
   );
 }
 function PanelHeader({

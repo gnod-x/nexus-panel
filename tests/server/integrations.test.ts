@@ -99,6 +99,27 @@ describe('integration configuration and safe summaries', () => {
     expect(invalid.connections.every(connection => connection.errorCode === 'config_invalid')).toBe(true);
     expect(JSON.stringify(invalid)).not.toContain('synthetic-marker');
   });
+  it('reads a configuration file completely when the file handle returns short reads', async () => {
+    const fixture = await server((_request, response) => {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify(speed()));
+    });
+    vi.spyOn(security, 'resolveTarget').mockImplementation(fixture.resolve);
+    const filename = await config({ version: 1, connections: [item(fixture.url)] });
+    const originalOpen = fs.promises.open.bind(fs.promises);
+    vi.spyOn(fs.promises, 'open').mockImplementation((async (...args: Parameters<typeof fs.promises.open>) => {
+      const handle = await originalOpen(...args);
+      const read = handle.read.bind(handle);
+      handle.read = ((buffer: Buffer, offset: number, length: number, position: number | null) =>
+        read(buffer, offset, Math.min(length, 7), position)) as typeof handle.read;
+      return handle;
+    }) as typeof fs.promises.open);
+
+    const snapshot = await readIntegrationSnapshot({ configPath: filename, demoMode: false, now: () => now });
+
+    expect(snapshot.mode).toBe('live');
+    expect(snapshot.connections[0]?.status).toBe('connected');
+  });
   it('summaries expose allowlisted numbers and scanning enum only, never remote fields', () => {
     const summary = summarizeIntegration('cfspeed', speed({ source_ip: 'synthetic-secret-marker', logs: 'synthetic-secret-marker' }));
     expect(summary.metrics.map(metric => metric.value)).toEqual([23, 7, 1, 2, '空闲']);

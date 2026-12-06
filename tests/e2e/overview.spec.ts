@@ -1,18 +1,18 @@
 const evidenceRoot = process.env.E2E_ARTIFACT_ROOT || "artifacts/home-refresh";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
 const timestamp = "2026-11-20T10:00:00.000Z";
 const makeService = (id: number, status: string, latencyMs: number | null) => ({
   id, groupId: id > 4 ? 2 : 1,
   name: ["Media Library", "Cloud Workspace", "Network Gateway", "Archive Storage", "Long Synthetic Workspace and Media Collection", "家庭实验室的长名称服务入口用于移动布局验证", "Seventh Service"][id - 1],
   slug: "service-" + id, description: "Synthetic service fixture for dashboard verification",
-  url: "https://example.test/service-" + id, healthUrl: null, icon: null,
+  url: "https://example.test/service-" + id, publicUrl: null, internalUrl: null, healthUrl: null, icon: null,
   tags: ["synthetic", "personal"], status, latencyMs, lastCheckedAt: status === "unknown" ? null : timestamp,
   enabled: true, sortOrder: id, createdAt: timestamp, updatedAt: timestamp,
 });
 const services = [makeService(1, "healthy", 20), makeService(2, "healthy", 40), makeService(3, "offline", 120), makeService(4, "unknown", null), makeService(5, "unknown", null), makeService(6, "unknown", null), makeService(7, "unknown", null)];
-async function fixture(page: Page, rows = services) {
-  await page.route("**/api/**", async (route) => {
+async function fixture(page: Page, rows = services, secureOrigin?: string) {
+  const api = async (route: Route) => {
     const path = new URL(route.request().url()).pathname;
     const payload = path === "/api/auth/status" ? { bootstrapped: true }
       : path === "/api/auth/me" ? { user: { id: 1, email: "synthetic@example.test", role: "admin", createdAt: timestamp } }
@@ -23,8 +23,18 @@ async function fixture(page: Page, rows = services) {
       : path === "/api/integrations" ? { snapshot: { version: 1, mode: "unconfigured", observedAt: timestamp, connections: [], available: [] } }
       : { error: "unexpected_test_request" };
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(payload) });
-  });
-  await page.goto("/");
+  };
+  if (secureOrigin) {
+    await page.context().route(`${secureOrigin}/**`, async (route) => {
+      const requestUrl = new URL(route.request().url());
+      if (requestUrl.pathname.startsWith("/api/")) return api(route);
+      const response = await route.fetch({ url: `http://127.0.0.1:4173${requestUrl.pathname}${requestUrl.search}` });
+      await route.fulfill({ response });
+    });
+  } else {
+    await page.route("**/api/**", api);
+  }
+  await page.goto(secureOrigin || "/");
   await expect(page.getByRole("heading", { name: "工作台", exact: true })).toBeVisible();
 }
 async function toggleHomepageTheme(page: Page) {
@@ -61,6 +71,128 @@ test("首屏直接显示服务看板，无搜索和筛选栏且链接与详情�
   await expect(page.locator(".command-results > button")).toHaveCount(1);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
+test("服务卡片点击优先探测内网，使用 HEAD 且不带 Cookie，内网失败后回退公网", async ({ page }) => {
+  const requests: Array<{ method: string; cookie: string | undefined }> = [];
+  await page.context().route("http://lan.example/**", async (route) => {
+    if (new URL(route.request().url()).pathname === "/favicon.ico") {
+      return route.fulfill({ status: 204 });
+    }
+    requests.push({ method: route.request().method(), cookie: route.request().headers().cookie });
+    if (route.request().method() === "HEAD") {
+      await route.fulfill({ status: 200 });
+    } else {
+      await route.fulfill({ status: 200, contentType: "text/html", body: '<link rel="icon" href="data:,"><title>LAN</title>' });
+    }
+  });
+  await page.context().route("https://wan.example/**", async route => {
+    if (new URL(route.request().url()).pathname === "/favicon.ico") {
+      return route.fulfill({ status: 204 });
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: '<link rel="icon" href="data:,"><title>WAN</title>',
+    });
+  });
+  const row = { ...services[0], url: "https://wan.example/service-1", publicUrl: "https://wan.example/service-1", internalUrl: "http://lan.example/service-1" };
+  await fixture(page, [row]);
+  const popupPromise = page.waitForEvent("popup");
+  await page.locator("a.nexus-service-open").press("Enter");
+  const popup = await popupPromise;
+  await expect(popup).toHaveURL("http://lan.example/service-1");
+  expect(requests).toEqual([
+    { method: "HEAD", cookie: undefined },
+    { method: "GET", cookie: undefined },
+  ]);
+});
+
+test("内网连接失败时卡片打开公网地址；没有公网时仍打开内网地址", async ({ page }) => {
+  await page.context().route("http://lan.example/**", async (route) => {
+    if (new URL(route.request().url()).pathname === "/favicon.ico") {
+      return route.fulfill({ status: 204 });
+    }
+    if (route.request().method() === "HEAD") await route.abort();
+    else await route.fulfill({ status: 200, contentType: "text/html", body: '<link rel="icon" href="data:,"><title>LAN</title>' });
+  });
+  await page.context().route("https://wan.example/**", async route => {
+    if (new URL(route.request().url()).pathname === "/favicon.ico") {
+      return route.fulfill({ status: 204 });
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: '<link rel="icon" href="data:,"><title>WAN</title>',
+    });
+  });
+  await fixture(page, [{ ...services[0], url: "https://wan.example/service-1", publicUrl: "https://wan.example/service-1", internalUrl: "http://lan.example/service-1" }]);
+  const publicPopupPromise = page.waitForEvent("popup");
+  await page.locator("a.nexus-service-open").click();
+  await expect(await publicPopupPromise).toHaveURL("https://wan.example/service-1");
+
+  await page.unroute("**/api/**");
+  await page.goto("about:blank");
+  await fixture(page, [{ ...services[0], url: "http://lan.example/only", publicUrl: null, internalUrl: "http://lan.example/only" }]);
+  const internalPopupPromise = page.waitForEvent("popup");
+  await page.locator("a.nexus-service-open").click();
+  await expect(await internalPopupPromise).toHaveURL("http://lan.example/only");
+});
+
+test("内网服务的规范路径重定向仍保留内网访问", async ({ page }) => {
+  const requests: string[] = [];
+  await page.context().route("http://lan.example/**", async (route) => {
+    if (new URL(route.request().url()).pathname === "/favicon.ico") {
+      return route.fulfill({ status: 204 });
+    }
+    const path = new URL(route.request().url()).pathname;
+    requests.push(`${route.request().method()} ${path}`);
+    if (path === "/service-1") {
+      await route.fulfill({ status: 302, headers: { location: "/login" } });
+    } else {
+      await route.fulfill({ status: 200, contentType: "text/html", body: '<link rel="icon" href="data:,"><title>LAN</title>' });
+    }
+  });
+  await page.context().route("https://wan.example/**", async route => {
+    if (new URL(route.request().url()).pathname === "/favicon.ico") {
+      return route.fulfill({ status: 204 });
+    }
+    requests.push(`WAN ${route.request().method()}`);
+    await route.fulfill({ status: 200, contentType: "text/html", body: '<link rel="icon" href="data:,"><title>WAN</title>' });
+  });
+  await fixture(page, [{ ...services[0], url: "https://wan.example/service-1", publicUrl: "https://wan.example/service-1", internalUrl: "http://lan.example/service-1" }]);
+  const popupPromise = page.waitForEvent("popup");
+  await page.locator("a.nexus-service-open").click();
+  await expect(await popupPromise).toHaveURL("http://lan.example/login");
+  expect(requests).toEqual(["HEAD /service-1", "HEAD /login", "GET /service-1", "GET /login"]);
+});
+
+test("HTTPS 面板直接打开内网地址，并在详情中提供备用地址", async ({ page }) => {
+  const navigationRequests: string[] = [];
+  await page.context().route("http://lan.example/**", async route => {
+    if (new URL(route.request().url()).pathname === "/favicon.ico") {
+      return route.fulfill({ status: 204 });
+    }
+    navigationRequests.push(`${route.request().method()} ${new URL(route.request().url()).host}`);
+    await route.fulfill({ status: 200, contentType: "text/html", body: '<link rel="icon" href="data:,"><title>LAN</title>' });
+  });
+  await page.context().route("https://wan.example/**", async route => {
+    if (new URL(route.request().url()).pathname === "/favicon.ico") {
+      return route.fulfill({ status: 204 });
+    }
+    navigationRequests.push(`WAN ${route.request().method()}`);
+    await route.fulfill({ status: 200, contentType: "text/html", body: '<link rel="icon" href="data:,"><title>WAN</title>' });
+  });
+  const row = { ...services[0], url: "https://wan.example/service-1", publicUrl: "https://wan.example/service-1", internalUrl: "http://lan.example/service-1" };
+  await fixture(page, [row], "https://panel.example.test");
+  const popupPromise = page.waitForEvent("popup");
+  await page.locator("a.nexus-service-open").click();
+  const popup = await popupPromise;
+  await expect(popup).toHaveURL("http://lan.example/service-1");
+  expect(navigationRequests).toEqual(["GET lan.example"]);
+
+  await page.locator(".nexus-card-details").click();
+  await expect(page.getByRole("link", { name: /打开备用地址/ })).toHaveAttribute("href", "https://wan.example/service-1");
 });
 
 test("首页无搜索和筛选标签，收藏切换独立可用且收藏优先", async ({ page }) => {

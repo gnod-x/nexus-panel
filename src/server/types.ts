@@ -23,6 +23,9 @@ export interface Service {
   slug: string;
   description: string;
   url: string;
+  /** Legacy/effective fallback URL; publicUrl is authoritative when present. */
+  publicUrl: string | null;
+  internalUrl: string | null;
   healthUrl: string | null;
   icon: string | null;
   tags: string[];

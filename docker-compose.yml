@@ -1,6 +1,6 @@
 services:
   nexus-panel:
-    image: ${NEXUS_IMAGE:-nexus-panel:0.2.0}
+    image: ${NEXUS_IMAGE:-nexus-panel:0.2.2}
     restart: unless-stopped
     init: true
     read_only: true

@@ -54,6 +54,22 @@ describe('Sun-Panel migration endpoint',()=>{
     const invalidHealth=await app.inject({method:'POST',url:'/api/services',headers:{...headers,cookie},payload:{...base,healthUrl:'file:///etc/passwd'}});
     expect(invalidHealth.statusCode).toBe(400);expect(store.listServices()).toHaveLength(0);
   });
+  it('accepts public plus internal addresses and internal-only services',async()=>{
+    const dual=await app.inject({method:'POST',url:'/api/services',headers:{...headers,cookie},payload:{name:'Dual',slug:'dual',url:'http://192.168.1.24:8080/',internalUrl:'http://192.168.1.22:8080/'}});
+    expect(dual.statusCode).toBe(201);
+    expect(dual.json().service).toMatchObject({url:'http://192.168.1.24:8080/',publicUrl:'http://192.168.1.24:8080/',internalUrl:'http://192.168.1.22:8080/'});
+    const internal=await app.inject({method:'POST',url:'/api/services',headers:{...headers,cookie},payload:{name:'LAN only',slug:'lan-only',internalUrl:'http://192.168.1.23:8080/'}});
+    expect(internal.statusCode).toBe(201);
+    expect(internal.json().service).toMatchObject({url:'http://192.168.1.23:8080/',publicUrl:null,internalUrl:'http://192.168.1.23:8080/'});
+    const legacyFallback=await app.inject({method:'POST',url:'/api/services',headers:{...headers,cookie},payload:{name:'Legacy fallback',slug:'legacy-fallback',url:'http://192.168.1.24:8080/',publicUrl:null,internalUrl:null}});
+    expect(legacyFallback.statusCode).toBe(201);
+    expect(legacyFallback.json().service).toMatchObject({url:'http://192.168.1.24:8080/',publicUrl:'http://192.168.1.24:8080/',internalUrl:null});
+    const legacyUpdate=await app.inject({method:'PATCH',url:`/api/services/${legacyFallback.json().service.id}`,headers:{...headers,cookie},payload:{url:'http://192.168.1.25:8080/',publicUrl:null,internalUrl:null}});
+    expect(legacyUpdate.statusCode).toBe(200);
+    expect(legacyUpdate.json().service).toMatchObject({url:'http://192.168.1.25:8080/',publicUrl:'http://192.168.1.25:8080/',internalUrl:null});
+    const invalidInternal=await app.inject({method:'POST',url:'/api/services',headers:{...headers,cookie},payload:{name:'Bad LAN',slug:'bad-lan',internalUrl:'file:///etc/passwd'}});
+    expect(invalidInternal.statusCode).toBe(400);
+  });
   it('returns conflicts for duplicate service slugs',async()=>{
     const base={name:'Router',slug:'router',url:'http://192.168.1.1:80'};
     const first=await app.inject({method:'POST',url:'/api/services',headers:{...headers,cookie},payload:base});

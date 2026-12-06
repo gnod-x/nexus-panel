@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { FolderPlus, Upload, X } from "lucide-react";
 import type { Group } from "../server/types";
 import { actionError, api } from "./api";
 import { Dialog } from "./Dialog";
+import { parseSortOrderInput } from "./directory-order";
 
 export type ManagementAction =
   | { type: "group"; group?: Group }
@@ -18,10 +19,12 @@ export function ManagementDialog({ action, canDelete, onClose, onDone }: {
   const [name, setName] = useState(group?.name ?? "");
   const [slug, setSlug] = useState(group?.slug ?? "");
   const [color, setColor] = useState(group?.color ?? "#3b82f6");
+  const [sortOrder, setSortOrder] = useState(String(group?.sortOrder ?? 0));
   const [preview, setPreview] = useState<{ body: string; groups: number; services: number }>();
   const [reading, setReading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const sortOrderHelpId = useId();
   const title = action.type === "import" ? "导入 Sun-Panel" : group ? "编辑分组" : "添加分组";
   const groupUrl = group ? `/api/groups/${group.id}` : "/api/groups";
 
@@ -63,7 +66,12 @@ export function ManagementDialog({ action, canDelete, onClose, onDone }: {
         );
         onDone(`已导入 ${imported.groups} 个分组、${imported.services} 个服务。`);
       } else {
-        await api(groupUrl, { method: group ? "PATCH" : "POST", body: JSON.stringify({ name, slug, color }) });
+        const parsedSortOrder = parseSortOrderInput(sortOrder);
+        if (parsedSortOrder === null) {
+          setError("排序权重须为 0 至 100000 的整数。");
+          return;
+        }
+        await api(groupUrl, { method: group ? "PATCH" : "POST", body: JSON.stringify({ name, slug, color, sortOrder: parsedSortOrder }) });
         onDone(group ? "分组已更新。" : "分组已创建。");
       }
     } catch (cause) {
@@ -106,6 +114,13 @@ export function ManagementDialog({ action, canDelete, onClose, onDone }: {
             <label>分组名称<input required maxLength={80} value={name} onChange={(event) => setName(event.target.value)} /></label>
             <label>分组标识符<input required pattern="[a-z0-9\-]+" maxLength={96} value={slug} onChange={(event) => setSlug(event.target.value)} /></label>
             <label>颜色<input type="color" value={color} onChange={(event) => setColor(event.target.value)} /></label>
+            <div className="modal-field">
+              <label>
+                排序权重
+                <input type="number" min={0} max={100000} step={1} inputMode="numeric" aria-describedby={sortOrderHelpId} value={sortOrder} onChange={(event) => setSortOrder(event.target.value)} />
+              </label>
+              <span id={sortOrderHelpId} className="field-help">数字越小越靠前（0–100000），默认为 0。</span>
+            </div>
           </>
         )}
         {error && <p className="auth-error" role="alert">{error}</p>}

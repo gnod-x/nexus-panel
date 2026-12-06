@@ -15,9 +15,20 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
     headers,
     body: options?.body ?? (mutation ? "{}" : undefined),
   });
-  const data = await response.json();
-  if (!response.ok) throw new ApiError(response.status, data.error ?? "request_failed");
-  return data;
+  const text = await response.text();
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    if (!response.ok) throw new ApiError(response.status, "request_failed");
+    throw new ApiError(response.status, "invalid_response");
+  }
+  if (!response.ok) {
+    const code = typeof data === "object" && data !== null && !Array.isArray(data) &&
+      "error" in data && typeof data.error === "string" ? data.error : "request_failed";
+    throw new ApiError(response.status, code);
+  }
+  return data as T;
 }
 
 export function actionError(error: unknown, fallback: string): string {

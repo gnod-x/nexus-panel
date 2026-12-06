@@ -2,12 +2,13 @@ import { useMemo, type CSSProperties, type PointerEvent } from "react";
 import {
   AlertCircle, AppWindow, ArrowUpRight, BookOpen, Cloud, FolderOpen, Globe2,
   HardDrive, Image, Info, Layers3, Network, NotebookPen, Play, RefreshCw,
-  Settings, Sparkles, Star, Workflow,
+  Orbit, Settings, Sparkles, Star, Workflow,
 } from "lucide-react";
 import type { Group, Service } from "../server/types";
 import type { TaskSnapshot } from "../shared/tasks";
-import { HOME_FONTS, type HomeFontId } from "../shared/home-fonts";
+import type { HomeFontId } from "../shared/home-fonts";
 import { Tasks } from "./Tasks";
+import { openServiceWithFallback, serviceFallbackUrl, servicePreferredUrl } from "./service-navigation";
 import "./home.css";
 
 export interface HomeProps {
@@ -31,7 +32,7 @@ export interface HomeProps {
 const ENTER_DELAYS = [0, 32, 60, 86, 108, 128, 146, 162, 176];
 
 export function Home({
-  services, favorites, homeFont = "calligraphy", refreshing, directoryState = "ready",
+  services, favorites, homeFont, refreshing, directoryState = "ready",
   taskSnapshot = null, taskLoading = false, taskError = "",
   onRefresh, onRefreshTasks, onManage, onDetails, onToggleFavorite,
 }: HomeProps) {
@@ -50,18 +51,23 @@ export function Home({
     <div
       className="nexus-home nx-workbench nx-focused"
       data-home-font={homeFont}
-      style={{ "--nx-home-font-family": HOME_FONTS[homeFont].family } as CSSProperties}
     >
       <h1 className="sr-only">工作台</h1>
 
-      {onManage && (
-        <div className="nx-top-utility">
-          <button className="nx-dock-btn" aria-label="进入管理" onClick={onManage}>
-            <Settings size={15} aria-hidden="true" />
-            <span>管理</span>
-          </button>
-        </div>
-      )}
+      <header className="nx-home-header">
+        <a className="nx-home-brand" href="#/" aria-label="gnod 首页">
+          <span className="nx-home-brand-mark" aria-hidden="true"><Orbit size={18} strokeWidth={1.8} /></span>
+          <span className="nx-home-brand-name">gnod</span>
+        </a>
+        {onManage && (
+          <div className="nx-top-utility">
+            <button className="nx-dock-btn" aria-label="进入管理" onClick={onManage}>
+              <Settings size={15} aria-hidden="true" />
+              <span>管理</span>
+            </button>
+          </div>
+        )}
+      </header>
 
       <div className="nx-body">
         <section className="nx-directory" aria-labelledby="nx-services-title" aria-busy={directoryState === "loading"}>
@@ -165,7 +171,9 @@ function ServiceTile({
   onDetails: () => void;
   onFavorite: () => void;
 }) {
-  const safeUrl = /^https?:\/\//i.test(service.url);
+  const fallbackUrl = serviceFallbackUrl(service);
+  const preferredUrl = servicePreferredUrl(service);
+  const safeUrl = Boolean(fallbackUrl || preferredUrl);
   const Glyph = serviceGlyph(service);
   const tone = index % 5;
   const slot = index % 9;
@@ -188,7 +196,13 @@ function ServiceTile({
         <Glyph size={98} strokeWidth={1.2} />
       </div>
       {safeUrl ? (
-        <a className="nexus-service-open nx-tile-link" href={service.url} target="_blank" rel="noopener noreferrer">
+        <a
+          className="nexus-service-open nx-tile-link"
+          href={preferredUrl || fallbackUrl || "#"}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(event) => { void openServiceWithFallback(event, service); }}
+        >
           {content}
         </a>
       ) : (

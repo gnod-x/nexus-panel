@@ -22,20 +22,19 @@ def slugify(value: str, fallback: str) -> str:
     return slug or fallback
 
 
-def safe_url(primary: str | None, fallback: str | None) -> str | None:
-    for candidate in (primary, fallback):
-        if not candidate:
-            continue
-        try:
-            parsed = urlsplit(candidate.strip())
-            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
-                continue
-            if any(SECRET_QUERY_KEY.search(key) for key, _ in parse_qsl(parsed.query, keep_blank_values=True)):
-                continue
-            return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path, urlencode(parse_qsl(parsed.query, keep_blank_values=True)), ""))
-        except ValueError:
-            continue
-    return None
+def safe_url(candidate: str | None) -> str | None:
+    """Return one sanitized HTTP(S) URL, or None when it is unsafe/unusable."""
+    if not candidate:
+        return None
+    try:
+        parsed = urlsplit(candidate.strip())
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            return None
+        if any(SECRET_QUERY_KEY.search(key) for key, _ in parse_qsl(parsed.query, keep_blank_values=True)):
+            return None
+        return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path, urlencode(parse_qsl(parsed.query, keep_blank_values=True)), ""))
+    except ValueError:
+        return None
 
 
 def export(source: Path) -> tuple[dict, dict]:
@@ -86,7 +85,9 @@ def export(source: Path) -> tuple[dict, dict]:
             # Read display text only; never copy image/HTML/other icon fields.
             if isinstance(icon_payload, dict) and isinstance(icon_payload.get("text"), str):
                 name = icon_payload["text"].strip()
-        url = safe_url(row["lan_url"], row["url"])
+        public_url = safe_url(row["url"])
+        internal_url = safe_url(row["lan_url"])
+        url = public_url or internal_url
         if not name or not url:
             skipped += 1
             continue
@@ -98,6 +99,8 @@ def export(source: Path) -> tuple[dict, dict]:
             suffix += 1
         used_services.add(slug)
         item = {"name": name[:100], "slug": slug, "url": url, "tags": []}
+        if internal_url:
+            item["internalUrl"] = internal_url
         description = (row["description"] or "").strip()
         # Drop the whole description when recognized credentials are present:
         # partial replacement can leave quoted/multiword values behind.

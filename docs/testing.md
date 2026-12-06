@@ -1,85 +1,81 @@
-# Testing and release evidence
+# Testing and release verification
 
-Use Node.js 22 and `package-lock.json`. Run tests against disposable synthetic fixtures. A source build, a running process, HTTP reachability and authenticated end-to-end behavior are separate checks.
+Use Node.js 22 and the committed `package-lock.json`. Run tests as an ordinary user against disposable synthetic fixtures. A source build, container health, HTTP reachability and authenticated end-to-end behavior are separate checks.
 
-## Static, unit/API and Python checks
+## Static, unit/API, Python and font checks
 
 ```bash
 npm ci
 npm run check
-python3 -B -m unittest discover -s tests -p 'test*.py' -v
-python3 -B -m unittest discover -s tests/server -p 'test*.py' -v
+python3 -B -m unittest discover -s tests -p 'test_*.py'
+python3 -B -m unittest discover -s tests/server -p 'test_*.py'
+python3 -B scripts/check-font-assets.py
 npm audit --omit=dev --audit-level=high
+git diff --check
 ```
 
-`npm run check` combines type checking, Vitest and production build; it does not run Python, browsers or containers. Both Python discovery roots are required. Permission tests must run as an ordinary user. Python `-B` avoids disposable bytecode caches.
+`npm run check` runs both TypeScript projects, Vitest and the Vite/server production build. It does not run Python, browser or container checks. Both Python discovery roots are required; permission tests must run without root privileges. Python `-B` avoids disposable bytecode caches.
 
-The 0.2.0 candidate passed 338 Vitest tests, 19 root Python methods, 24 server Python methods, type checking and production build. Production npm audit reported zero known vulnerabilities in that run; this is a point-in-time result.
+The latest verified v0.2.2 source baseline contains 28 Vitest files / 410 passing tests, 20 passing top-level Python tests and 24 passing server Python tests. Both TypeScript projects and the production build passed. Record the exact source revision and actual results whenever these checks are repeated; counts are evidence, not a reason to skip or weaken tests.
+
+Vitest covers authentication/roles/origin, session expiry and the expiry index, schema 1→2 migration, dual-address validation and legacy compatibility, SSRF/CIDR/IPv6 boundaries, security/cache headers, static traversal rejection, same-service health-check coalescing, bounded import target deduplication, atomic import rollback, directory ordering, request/session locks and administrator-only export/import round-trips (including internal-only and ungrouped services).
+
+The font audit verifies six families and sixteen source WOFF2 assets (26,589,976 bytes), their pinned hashes, licenses and declared Unicode ranges. Optional `--binary` and `--source-dir` checks validate binary cmap/names/weight and pinned upstream sources; they require the documented additional tooling/source files. The normal audit alone does not claim those optional checks ran. Production emits fourteen external WOFF2 files and embeds two small extended shards in CSS; final-image checks must decode and hash those data URLs as well. See [font provenance and commands](homepage-fonts.md).
 
 ## Chromium baseline
 
 ```bash
 npx playwright install --with-deps chromium
-E2E_ARTIFACT_ROOT=artifacts/local-release-20261125/baseline/final \
-  npx playwright test --config playwright.config.ts
+E2E_ARTIFACT_ROOT=artifacts/baseline npm run test:e2e
 ```
 
-The baseline owns loopback 4173, rebuilds the source, starts a memory-database server and excludes `audit-ui.spec.ts`. `PLAYWRIGHT_CHROMIUM_PATH` can select an installed compatible browser; otherwise Playwright's managed Chromium is used. One worker avoids shared fixture races.
+`playwright.config.ts` owns loopback port 4173, rebuilds the checkout and starts a disposable memory-database server. One worker avoids shared fixture races. `PLAYWRIGHT_CHROMIUM_PATH` may select an installed compatible Chromium; otherwise Playwright uses its managed browser. The baseline excludes `audit-ui.spec.ts`.
+
+Browser suites cover:
+
+- `panel.spec.ts`, `website-navigation.spec.ts` and `overview.spec.ts`: authentication, management routes, services/groups, exact form labels, native dialogs, keyboard focus, themes, favorites, command search, dual-address navigation and fallback, 320px layouts and large text.
+- `home-font-settings.spec.ts`: all six presets, real font loading, preview/save/persistence, operator/viewer boundaries, authentication cache, interface-wide scope, loading failure and retry, narrow layouts and enlarged text.
+- `home-schedule.spec.ts` and `tasks.spec.ts`: embedded schedules, task-center navigation, demo/unconfigured/live states, freshness, errors and unknown execution evidence.
+- `auth-error.spec.ts`, `auth-validation.spec.ts` and `login-username.spec.ts`: the shared 10-second pre-login deadline, retryable failures, proxy-origin errors, exact passwords, input normalization and optional login aliases.
+- `integrations.spec.ts`: read-only adapters, bounded responses, stale/failure/unconfigured states and role boundaries.
+
+Form help belongs outside the associated `label`; `aria-describedby` links each input to its help text. Address and sorting controls must retain their exact accessible names, distinct accessible descriptions, 16px input text and principal control sizes of at least 44px.
 
 ## Independent Chromium and Firefox audit
 
 ```bash
 npx playwright install --with-deps chromium firefox
 chromium_path=$(node -e 'console.log(require("@playwright/test").chromium.executablePath())')
-E2E_ARTIFACT_ROOT=artifacts/local-release-20261125/audit/final \
+E2E_ARTIFACT_ROOT=artifacts/audit \
   PLAYWRIGHT_CHROMIUM_PATH="$chromium_path" \
   npx playwright test --config playwright.audit-ui.config.ts
-E2E_ARTIFACT_ROOT=artifacts/local-release-20261125/audit/final \
+E2E_ARTIFACT_ROOT=artifacts/audit \
   AUDIT_BROWSER=firefox AUDIT_REUSE_BUILD=true \
   npx playwright test --config playwright.audit-ui.config.ts
 ```
 
-The audit owns loopback 4274 and a separate memory-database server. Its build path resolves from the current checkout. Run engines sequentially. Reuse is valid only when the existing audit build matches the exact source under test; source changes require rebuilding. Artifact roots should be checkout-relative and identify each run. Separate suites use independent ports/paths but still require sufficient CPU/memory.
+The audit owns loopback port 4274 and a separate memory database/build. It runs `audit-ui.spec.ts`, `home-schedule.spec.ts` and `home-font-settings.spec.ts`. Run engines sequentially. Reuse a build only when it matches the exact source under test; source changes require rebuilding.
 
-Coverage includes role boundaries, real isolated CRUD/import rollback, session/request ordering, failures versus empty data, task freshness, management routes, native dialogs/drawers, keyboard/focus, reduced motion, both themes, 320px layouts, enlarged text, long uninterrupted names and bounded capacity fixtures. The audit also runs homepage schedule/font cases. Chromium does not substitute for Firefox.
+Coverage includes isolated real CRUD/import rollback, roles, session/request ordering, failure versus empty data, native dialogs/drawers, route focus, keyboard, reduced motion, both themes, 320px layouts, 200% text, uninterrupted long names and bounded capacity fixtures. Font checks distinguish a CSS family string from an actual loaded/rendered face. Firefox evidence does not claim Chromium's per-node platform-font inspection.
 
-## Image, recovery and deployment checks
+Current suite discovery finds 81 baseline cases across ten files and 92 audit cases across three files. These are discovery counts, not passing browser-test counts; the current source checks did not execute a browser engine. Browser test discovery/typechecking is not browser execution. Historical browser acceptance predates later source changes; rerun the current checkout before claiming current browser acceptance. If browser engines are unavailable, report that limit explicitly. A successful Chromium baseline does not imply the independent audit or Firefox passed.
+
+## Container build and backup/restore smoke
 
 ```bash
-docker build --build-arg APP_VERSION=0.2.0 -t nexus-panel:0.2.0 .
-LOGIN_USERNAME= LOGIN_USER_ID= bash scripts/compose-smoke.sh nexus-panel:0.2.0
+docker build --build-arg APP_VERSION=0.2.2 -t nexus-panel:0.2.2 .
+LOGIN_USERNAME= LOGIN_USER_ID= bash scripts/compose-smoke.sh nexus-panel:0.2.2
 bash scripts/package-release.sh release
 ```
 
-The smoke script creates disposable Compose projects/volumes and synthetic credentials. It covers anonymous protection, first-admin bootstrap/login, directory/health checks, default/changed fonts, restart persistence, whole-volume backup/new-volume restore, unconfigured boundaries and explicit demo mode. Its `down -v` cleanup applies only to temporary projects. Packaging unit tests use a synthetic Docker CLI; also inspect the real image/bundle and checksum.
+Container build and disposable Compose smoke/backup-restore checks have passed for the v0.2.2 baseline. Rebuild and rerun them for the final release source. `compose-smoke.sh` creates isolated projects/volumes and synthetic credentials. It verifies anonymous protection, administrator bootstrap/password login, directory and explicit health checks, default font and `xing`/`brush` persistence, restart, whole-volume backup/new-volume restore, safe unconfigured defaults and explicit demo mode. Its `down -v` cleanup applies only to temporary projects.
 
-For an installed service, compare effective Compose configurations, preserving project/volume/mounts, private allowlist and resource/security limits. Take a stopped-volume private backup. Verify Docker health, version 0.2.0, current HTML/JS/CSS/font hashes and anonymous 401 responses, then authenticated read-only directory/task/integration/settings behavior. Compare integrity, schema and table counts/content digests against the stopped pre-upgrade state. Temporary maintenance sessions must be removed in `finally`; their use does not claim that a user's password-based browser login was tested.
+Packaging tests use a synthetic Docker CLI to verify archive layout, complete documentation, licenses, image naming, checksum generation and failure cleanup; they do not prove a real image was exported. Inspect the real archive separately. The tag-triggered `.github/workflows/release.yml` workflow validates versions, runs the baseline Chromium suite and source checks, builds and smoke-tests the image, then packages it with `docs/releases/v0.2.2.md` as release notes. The independent browser audit remains a separate gate.
 
-## Release diagnostic history
+For an existing installation, preserve the Compose project, volume, private environment, input mounts and resource/security limits. Take a consistent private backup, compare schema/integrity and expected data/settings before and after upgrade, verify Docker health and version, then test authenticated reads and served HTML/JS/CSS/font assets. Anonymous protected reads must return 401. See [deployment and recovery](deployment.md).
 
-Historical cloud font-specific tests passed, but broad cloud suites had stale heading/task-navigation assertions. They were not accepted as full-release evidence. Local tests now use the current hidden 工作台 heading, embedded homepage task section and separate management routes while retaining behavior coverage.
+## Verification boundaries and evidence handling
 
-The first local baseline recorded 53/57 passed; failures exposed a genuine 320px long-name task-card overflow and obsolete light-default theme expectations. The first audit recorded 71/74 passed: that overflow/theme issue and a composite CRUD test reaching its total deadline while sharing constrained browser resources. The flex child's minimum content width caused the overflow; a local `min-width: 0` and `overflow-wrap: anywhere` repair passed independent probes in both themes at 320/375/844/1440px and doubled text at 320px. Initial failures remain diagnostic evidence. Final acceptance uses fresh builds/reruns after the repairs, without skipped tests or weakened overflow assertions.
+Record actual test counts, failures, runtime/browser versions and source identity. Keep reports, screenshots/traces, temporary databases, private configurations and deployment-specific backups out of source control and release bundles. Clean only the current task's disposable resources.
 
-## Accepted 0.2.0 results — 2026-11-25
-
-The accepted application and test inputs match commit `f19779cc2c6ece155ada0311d4a721bb8683cdf5`; subsequent release-document updates do not change those inputs. The local browser runs used one worker and zero retries. Each suite completed with zero skipped, unexpected or flaky results.
-
-| Check | Accepted result | Duration / evidence |
-| --- | --- | --- |
-| Chromium baseline | 57/57 passed | 242.4 seconds; `baseline/final-isolated/` |
-| Independent Chromium audit | 74/74 passed | 306.5 seconds; `audit/accepted/browser-results-chromium.json` |
-| Independent Firefox audit | 74/74 passed | 313.3 seconds; `audit/accepted/browser-results-firefox.json` |
-| Static, unit/API and production build | Type checks, 338 Vitest tests and build passed | `static-vitest-build-final.log` |
-| Python discovery roots | 19 root and 24 server methods passed | `python-root-final.log`, `python-server-final.log` |
-| Production dependency audit | Zero reported vulnerabilities | `npm-audit-production.json` |
-| Final local image smoke | Install, auth, fonts, restart and isolated backup/restore passed | `container-smoke-final.log` |
-| Independent GitHub candidate CI | Passed for `f19779c` | Actions run `45594897585` |
-
-Evidence paths above are relative to the private local directory `artifacts/local-release-20261125/`, excluded from source control and release bundles. The audit's 34 source-file hashes and the baseline's 44 input hashes were rechecked against the accepted checkout. The published-bundle image and live deployment require separate post-publication verification; these candidate results alone do not claim that rollout has occurred.
-
-## Evidence scope and retention
-
-Retain JSON reports, logs, relevant screenshots/traces, image identities and required private rollback materials. Keep household data/configuration out of source control and release assets. Remove this task's temporary browsers/dependencies, isolated containers/volumes and superseded build outputs after verification; never prune another task's resources.
-
-Fixture or short-run success does not prove long-term capacity, complete task coverage, external-job execution, universal credential DLP, visitor-device fonts or real remote-client acceptance. Read-only integration connectivity does not prove that upstream data just changed.
+Fixture or short-run success does not prove physical-device/remote-client acceptance, long-term capacity, complete task coverage, external-job execution or universal credential detection. API health does not prove an upstream service or scheduled job succeeded. Never describe a test as passed based only on discovery, a prior build or a healthy deployed process.

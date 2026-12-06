@@ -18,5 +18,26 @@ describe('server security',()=>{
       await expect(resolveTarget(target)).rejects.toThrow();
     }
   });
+  it('rejects IPv4-compatible IPv6 even when IPv6 targets are otherwise allowed',async()=>{
+    process.env.HEALTH_ALLOWED_CIDRS='::/0,0.0.0.0/0';
+    await expect(validateTargetUrl('http://[::c0a8:101]')).rejects.toThrow();
+  });
+  it('recompiles HEALTH_ALLOWED_CIDRS immediately after an environment change and ignores invalid fragments',async()=>{
+    process.env.HEALTH_ALLOWED_CIDRS='192.168.50.0/24,not-a-cidr';
+    await expect(validateTargetUrl('http://192.168.50.8')).resolves.toBeInstanceOf(URL);
+    process.env.HEALTH_ALLOWED_CIDRS='192.168.51.0/24';
+    await expect(validateTargetUrl('http://192.168.50.8')).rejects.toThrow();
+    await expect(validateTargetUrl('http://192.168.51.8')).resolves.toBeInstanceOf(URL);
+  });
+  it('rejects metadata IPv6 in non-canonical notation', async () => {
+    process.env.HEALTH_ALLOWED_CIDRS = '::/0,0.0.0.0/0';
+    await expect(validateTargetUrl('http://[fd00:0ec2:0:0:0:0:0:254]')).rejects.toThrow();
+  });
+  it('rejects malformed CIDR suffixes instead of treating them as /0', async () => {
+    process.env.HEALTH_ALLOWED_CIDRS = '192.168.50.0/';
+    await expect(validateTargetUrl('http://192.168.50.8')).rejects.toThrow();
+    process.env.HEALTH_ALLOWED_CIDRS = '192.168.50.0/24/extra';
+    await expect(validateTargetUrl('http://192.168.50.8')).rejects.toThrow();
+  });
   it('pins a literal destination address for a health check without network access',async()=>{const resolved=await resolveTarget('https://1.1.1.1/health');expect(resolved.url.hostname).toBe('1.1.1.1');expect(resolved.address).toBe('1.1.1.1');});
 });

@@ -78,10 +78,41 @@ class SunPanelExportTests(unittest.TestCase):
             self.assertEqual((services[0]["name"], services[0]["slug"], services[0]["groupSlug"]), ("Synthetic Launcher", "stable-source", "duplicate"))
             self.assertEqual(services[1]["name"], "Status")
             self.assertEqual((services[2]["name"], services[2]["slug"]), ("Synthetic Launcher", "synthetic-launcher"))
-            self.assertTrue(all(set(service) <= {"name", "slug", "url", "tags", "description", "groupSlug"} for service in services))
+            self.assertTrue(all(set(service) <= {"name", "slug", "url", "internalUrl", "tags", "description", "groupSlug"} for service in services))
             serialized = json.dumps(data)
             for sentinel in ["SYNTHETIC_IMAGE_SENTINEL", "SYNTHETIC_HTML_SENTINEL", "SYNTHETIC_ICON_SECRET_SENTINEL", "Do not replace explicit title"]:
                 self.assertNotIn(sentinel, serialized)
+
+    def test_export_preserves_safe_public_and_internal_addresses_and_allows_internal_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "dual-address.db"
+            with sqlite3.connect(source) as db:
+                db.executescript(
+                    """
+                    CREATE TABLE item_icon_group (
+                        id INTEGER PRIMARY KEY, title TEXT, only_name TEXT, sort INTEGER, deleted_at TEXT
+                    );
+                    CREATE TABLE item_icon (
+                        id INTEGER PRIMARY KEY, title TEXT, only_name TEXT, url TEXT,
+                        lan_url TEXT, description TEXT, item_icon_group_id INTEGER,
+                        sort INTEGER, deleted_at TEXT
+                    );
+                    INSERT INTO item_icon_group VALUES (1, 'Core', 'core', 1, NULL);
+                    INSERT INTO item_icon VALUES
+                      (1, 'Dual', 'dual', 'https://public.example/app', 'http://192.168.1.10:8080/app', '', 1, 1, NULL),
+                      (2, 'LAN only', 'lan-only', NULL, 'http://192.168.1.11:8080/', '', 1, 2, NULL),
+                      (3, 'Unsafe LAN', 'unsafe-lan', 'https://public.example/unsafe', 'http://192.168.1.12/?token=secret', '', 1, 3, NULL);
+                    """
+                )
+            data, summary = export(source)
+            self.assertEqual(summary, {"groups": 1, "services": 3, "skippedCards": 0})
+            self.assertEqual(data["services"][0]["url"], "https://public.example/app")
+            self.assertEqual(data["services"][0]["internalUrl"], "http://192.168.1.10:8080/app")
+            self.assertEqual(data["services"][1], {
+                "name": "LAN only", "slug": "lan-only", "url": "http://192.168.1.11:8080/",
+                "internalUrl": "http://192.168.1.11:8080/", "tags": [], "groupSlug": "core",
+            })
+            self.assertNotIn("token=secret", json.dumps(data))
 
     def test_invalid_or_nontext_icon_payloads_do_not_invent_service_names(self) -> None:
         payloads = [

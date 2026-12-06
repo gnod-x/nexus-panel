@@ -58,6 +58,8 @@ else: sys.exit(43)
                       "docs/deployment.md","docs/architecture.md","docs/api-contract.md","docs/frontend.md",
                       "docs/testing.md","docs/migration.md","docs/observability.md","docs/homepage-fonts.md",
                       "docs/releases/v"+version+".md","licenses/LiuJianMaoCao-OFL.txt",
+                      "licenses/NotoSansSC-OFL.txt","licenses/NotoSerifSC-OFL.txt",
+                      "licenses/LXGWWenKai-OFL.txt","licenses/ZhiMangXing-OFL.txt","licenses/MaShanZheng-OFL.txt","licenses/font-manifest.json",
                       "examples/integrations.example.json","scripts/collect-tasks.py","nexus-panel-image.tar"}
             for name in required:self.assertIn(self.bundle+"/"+name,names)
             for source in (ROOT/"docs").rglob("*"):
@@ -76,6 +78,13 @@ else: sys.exit(43)
             self.assertIn("SIL OPEN FONT LICENSE Version 1.1",license_text)
             notices=package.extractfile(self.bundle+"/THIRD_PARTY_NOTICES.md").read().decode()
             self.assertIn("Liu Jian Mao Cao",notices)
+            for license_name in ["NotoSansSC-OFL.txt","NotoSerifSC-OFL.txt","LXGWWenKai-OFL.txt","ZhiMangXing-OFL.txt","MaShanZheng-OFL.txt"]:
+                with self.subTest(license=license_name):
+                    archived=package.extractfile(self.bundle+"/licenses/"+license_name).read()
+                    self.assertEqual(archived,(ROOT/"src/client/fonts"/license_name).read_bytes())
+                    self.assertIn("SIL OPEN FONT LICENSE",archived.decode())
+            self.assertEqual(package.extractfile(self.bundle+"/licenses/font-manifest.json").read(),
+                             (ROOT/"src/client/fonts/manifest.json").read_bytes())
             expected_image="nexus-panel:"+version
             compose=package.extractfile(self.bundle+"/docker-compose.yml").read().decode()
             example=package.extractfile(self.bundle+"/.env.example").read().decode()

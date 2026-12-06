@@ -65,8 +65,10 @@ json_post -d "$login" "$base/api/auth/bootstrap" >/dev/null
 json_post -c "$work/session" -d "$login" "$base/api/auth/login" >/dev/null
 curl -fsS --max-time 5 -b "$work/session" "$base/api/settings" |
   python3 -c 'import json, sys; assert json.load(sys.stdin)["homeFont"] == "calligraphy"'
-json_post -b "$work/session" -X PATCH -d '{"homeFont":"sans"}' "$base/api/settings" |
-  python3 -c 'import json, sys; assert json.load(sys.stdin)["homeFont"] == "sans"'
+for font in xing brush xing; do
+  json_post -b "$work/session" -X PATCH -d "{\"homeFont\":\"$font\"}" "$base/api/settings" |
+    python3 -c 'import json, sys; assert json.load(sys.stdin)["homeFont"] == sys.argv[1]' "$font"
+done
 curl -fsS --max-time 5 -b "$work/session" "$base/api/tasks" |
   python3 -c 'import json, sys; s = json.load(sys.stdin)["snapshot"]; assert s["mode"] == "unconfigured" and not s["tasks"] and s["freshness"] == "unknown"'
 curl -fsS --max-time 5 -b "$work/session" "$base/api/integrations" |
@@ -94,7 +96,7 @@ verify_directory() {
   curl -fsS --max-time 5 -b "$work/session" "$1/api/events" |
     python3 -c 'import json, sys; (e,) = json.load(sys.stdin)["events"]; assert e["type"] == "health_check"'
   curl -fsS --max-time 5 -b "$work/session" "$1/api/settings" |
-    python3 -c 'import json, sys; assert json.load(sys.stdin)["homeFont"] == "sans"'
+    python3 -c 'import json, sys; assert json.load(sys.stdin)["homeFont"] == "xing"'
 }
 
 compose "$primary" restart -t 5

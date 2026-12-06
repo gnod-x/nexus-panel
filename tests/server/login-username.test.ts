@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../../src/server/app.js";
 import { Store } from "../../src/server/db.js";
-import { hashPassword } from "../../src/server/security.js";
+import { hashPassword, tokenHash } from "../../src/server/security.js";
 
 describe("optional username login maps one existing account", () => {
  const keys = ["LOGIN_USERNAME", "LOGIN_USER_ID", "PUBLIC_ORIGIN", "NODE_ENV"] as const;
@@ -34,6 +34,14 @@ describe("optional username login maps one existing account", () => {
   const result=await login(app,"123456");
   expect(result.statusCode).toBe(400); expect(result.json()).toEqual({error:"invalid_input"});
   expect((await login(app,"existing@example.test")).statusCode).toBe(200);
+ });
+ it("purges expired sessions after successful authentication", async () => {
+  const user=store.createUser("existing@example.test",hashPassword("123456"));
+  const expiredHash=tokenHash("expired-session-token");
+  store.saveSession(expiredHash,user.id,"2000-01-01T00:00:00.000Z");
+  const app=appFor();
+  expect((await login(app,"existing@example.test")).statusCode).toBe(200);
+  expect(store.getSession(expiredHash)).toBeUndefined();
  });
  it("maps the configured alias to the existing user's session and role without provisioning", async () => {
   const target=store.createUser("existing@example.test",hashPassword("123456"),"viewer");

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowRight, Eye, EyeOff, LoaderCircle, Orbit } from "lucide-react";
-import { z } from "zod";
 import "./auth.css";
+import { isValidAuthEmail } from "./auth-validation";
 
 type AuthMode = "loading" | "error" | "login" | "bootstrap";
 type Credentials = { email?: string; password?: string };
@@ -10,8 +10,6 @@ type FieldErrors = { email?: string; password?: string };
 function normalizeEmail(value: string): string {
   return value.trim().replace(/＠/g, "@").replace(/[．。｡]/g, ".");
 }
-
-const emailSchema = z.string().email();
 
 export function AuthScreen({
   mode,
@@ -47,11 +45,11 @@ export function AuthScreen({
   function validateEmail(value: string): string | undefined {
     if (usernameMode) {
       if (!value) return "请填写用户名或邮箱。";
-      return emailSchema.safeParse(value).success || /^[A-Za-z0-9_.-]{1,64}$/.test(value)
+      return isValidAuthEmail(value) || /^[A-Za-z0-9_.-]{1,64}$/.test(value)
         ? undefined : "请输入有效的用户名或邮箱。";
     }
     if (!value) return "请填写邮箱，例如 admin@example.com。";
-    if (!emailSchema.safeParse(value).success) return "请输入有效邮箱，例如 admin@example.com。";
+    if (!isValidAuthEmail(value)) return "请输入有效邮箱，例如 admin@example.com。";
     return undefined;
   }
 

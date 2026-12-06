@@ -18,6 +18,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Verify self-hosted font assets
+        run: python3 -B scripts/check-font-assets.py
       - run: npm ci
       - run: npm run check
       - run: npx playwright install --with-deps chromium

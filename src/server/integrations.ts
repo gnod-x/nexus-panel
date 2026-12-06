@@ -44,7 +44,12 @@ async function readSmallFile(filename:string,maximum:number):Promise<Buffer> {
     const stat=await handle.stat();
     if(!stat.isFile()||stat.size>maximum)throw new IntegrationFailure("config_invalid");
     const buffer=Buffer.alloc(maximum+1);
-    const {bytesRead}=await handle.read(buffer,0,buffer.length,0);
+    let bytesRead=0;
+    while(bytesRead<buffer.length){
+      const result=await handle.read(buffer,bytesRead,buffer.length-bytesRead,null);
+      if(result.bytesRead===0)break;
+      bytesRead+=result.bytesRead;
+    }
     if(bytesRead>maximum)throw new IntegrationFailure("config_invalid");
     return buffer.subarray(0,bytesRead);
   }finally {await handle.close();}
@@ -168,7 +173,21 @@ async function collectOne(item:ConfigItem,now:number):Promise<IntegrationConnect
     }catch(cause){
       result={...(cached?.result??base),status:"error",checkedAt:new Date(now).toISOString(),freshness:cached?.result.observedAt?"stale":"unknown",errorCode:errorCode(cause)};
     }
-    cache.set(key,{at:now,result});if(cache.size>24)cache.delete(cache.keys().next().value!);return result;
+    cache.set(key,{at:now,result});
+    if(cache.size>24){
+      for(const [cachedKey,entry] of cache){
+        const age=now-entry.at;
+        if(age>=30_000||age<0)cache.delete(cachedKey);
+      }
+      while(cache.size>24){
+        let oldestKey:string|undefined;
+        let oldestAt=Infinity;
+        for(const [cachedKey,entry] of cache){if(entry.at<oldestAt){oldestAt=entry.at;oldestKey=cachedKey;}}
+        if(oldestKey===undefined)break;
+        cache.delete(oldestKey);
+      }
+    }
+    return result;
   };
   const promise=run();pendingRequests.set(key,promise);
   try{return await promise;}finally{pendingRequests.delete(key);}

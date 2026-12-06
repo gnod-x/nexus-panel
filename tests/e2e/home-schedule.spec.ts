@@ -194,6 +194,32 @@ test("保留云端首页四种视觉记录", async ({ page }) => {
   for (const theme of ["light", "dark"]) {
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
     await page.setViewportSize({ width: 1440, height: 1000 });
+    const tile = page.locator("article.nexus-service-card").first();
+    const colors = await tile.evaluate(element => {
+      const card = getComputedStyle(element);
+      const name = element.querySelector(".nx-tile-name");
+      return {
+        background: card.backgroundColor,
+        backgroundImage: card.backgroundImage,
+        ink: card.color,
+        nameInk: name ? getComputedStyle(name).color : "missing",
+      };
+    });
+    if (theme === "light") {
+      expect(colors).toEqual({
+        background: "rgb(255, 255, 255)",
+        backgroundImage: "none",
+        ink: "rgb(15, 23, 42)",
+        nameInk: "rgb(15, 23, 42)",
+      });
+    } else {
+      expect(colors.ink).toBe("rgb(255, 255, 255)");
+      expect(colors.nameInk).toBe("rgb(255, 255, 255)");
+      expect(colors.background).not.toBe("rgb(255, 255, 255)");
+    }
+    await tile.locator(".nx-tile-link").hover();
+    await expect.poll(() => tile.locator(".nx-tile-arrow").evaluate(element => getComputedStyle(element).color))
+      .toBe(theme === "light" ? "rgb(15, 23, 42)" : "rgb(255, 255, 255)");
     await page.screenshot({ path: evidenceRoot + '/home-desktop-' + theme + ".png", fullPage: true, animations: "disabled" });
     await page.setViewportSize({ width: 375, height: 812 });
     await noOverflow(page);

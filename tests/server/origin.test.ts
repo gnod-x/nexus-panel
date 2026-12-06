@@ -148,6 +148,11 @@ describe('production public-origin authentication flow', () => {
     });
     expect(logout.statusCode).toBe(200);
     expect(logout.json()).toEqual({ ok: true });
+    const clearedCookie = String(logout.headers['set-cookie']).toLowerCase();
+    expect(clearedCookie).toContain('path=/');
+    expect(clearedCookie).toContain('httponly');
+    expect(clearedCookie).toContain('secure');
+    expect(clearedCookie).toContain('samesite=lax');
     const expired = await app.inject({
       method: 'GET', url: '/api/auth/me', headers: { host: headers.host, cookie },
     });

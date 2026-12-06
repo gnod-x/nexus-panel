@@ -7,7 +7,7 @@ import { Store } from "../../src/server/db.js";
 import { AppSettings } from "../../src/server/settings.js";
 import { randomToken, tokenHash } from "../../src/server/security.js";
 
-describe("homepage font settings", () => {
+describe("interface font settings", () => {
   let store: Store;
   let app: ReturnType<typeof buildApp>;
   let settings: AppSettings;
@@ -52,10 +52,21 @@ describe("homepage font settings", () => {
     expect(saved.json()).toEqual({ homeFont: "serif" });
     expect(settings.getHomeFont()).toBe("serif");
   });
-  it("persists the global choice across settings-store restarts", () => {
-    settings.setHomeFont("kai");
-    expect(new AppSettings(path.join(directory, "settings.json")).getHomeFont()).toBe("kai");
+  it.each(["calligraphy", "xing", "brush", "sans", "serif", "kai"] as const)("persists the %s choice across settings-store restarts", (font) => {
+    settings.setHomeFont(font);
+    expect(new AppSettings(path.join(directory, "settings.json")).getHomeFont()).toBe(font);
     expect(fs.statSync(path.join(directory, "settings.json")).mode & 0o777).toBe(0o600);
+  });
+  it.each(["calligraphy", "xing", "brush", "sans", "serif", "kai"] as const)("accepts %s through the admin API and returns it to read-only users", async (font) => {
+    const saved = await app.inject({ method: "PATCH", url: "/api/settings", headers: { cookie: session("admin") }, payload: { homeFont: font } });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toEqual({ homeFont: font });
+    for (const role of ["operator", "viewer"] as const) {
+      const read = await app.inject({ method: "GET", url: "/api/settings", headers: { cookie: session(role) } });
+      expect(read.statusCode).toBe(200);
+      expect(read.json()).toEqual({ homeFont: font });
+    }
+    expect(new AppSettings(path.join(directory, "settings.json")).getHomeFont()).toBe(font);
   });
   it("rejects corrupted persisted settings instead of applying an unknown value", () => {
     fs.writeFileSync(path.join(directory, "settings.json"), JSON.stringify({ version: 1, homeFont: "url(http://example.test/font)" }));
